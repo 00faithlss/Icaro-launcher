@@ -4,6 +4,8 @@
 //! Preparación de Vanilla y proceso del juego, usando las vistas del System Design.
 
 use crate::{App, Mensaje};
+#[path = "juego_actividad.rs"]
+pub(crate) mod actividad;
 use icaro_core::{auth::CancellationToken, instancias::Instancia, java, lanzamiento, minecraft};
 use icaro_ui::{
     componentes::{self, EstadoJugar},
@@ -33,11 +35,13 @@ use std::{
 
 #[derive(Debug, Clone)]
 pub struct Preparacion {
+    actividad: Option<std::sync::Arc<icaro_core::actividad_instancia::Guardia>>,
     pub minecraft: minecraft::Instalado,
     pub java: java::Java,
 }
 
 struct Solicitud {
+    actividad: Option<std::sync::Arc<icaro_core::actividad_instancia::Guardia>>,
     instancia: Instancia,
     jugar: bool,
     java: Option<std::path::PathBuf>,
@@ -280,6 +284,9 @@ pub enum Accion {
     Reintentar(usize),
     QuitarRegistro(usize),
     Detener(String),
+    /// Cancelar desde la pantalla de carga: detiene la preparación o el
+    /// proceso que aún no abrió su ventana y retira la capa.
+    CancelarArranque,
     Ventana(String, u64, u32, ResultadoVentana),
     UmbralRetirado(String, u64, Instant),
     Copiar,
@@ -452,7 +459,15 @@ pub fn iniciar(app: &mut App, index: usize, jugar: bool) -> Task<Mensaje> {
     iniciar_con_servidor(app,index,jugar,None)
 }
 pub fn iniciar_con_servidor(app:&mut App,index:usize,jugar:bool,servidor:Option<String>)->Task<Mensaje> {
+    if let Some(t)=crate::compartir_real::antes_de_jugar(app,index,jugar,servidor.clone()) {return t;}
+    iniciar_revisado(app,index,jugar,servidor,None)
+}
+pub(crate) fn iniciar_revisado(app:&mut App,index:usize,jugar:bool,servidor:Option<String>,actividad:Option<std::sync::Arc<icaro_core::actividad_instancia::Guardia>>)->Task<Mensaje> {
     if let Some(i)=app.servicios.instancias.registros.get(index) {
+        if actividad.is_some() && app.servicios.juego.ocupada(&i.id) {
+            app.avisar("La actividad de la instancia cambió. Espera y vuelve a comprobar antes de jugar.".into());
+            return Task::none();
+        }
         if servidor.is_some()&&app.servicios.juego.ocupada(&i.id) {
             app.avisar("Espera a que termine la actividad de esta instancia antes de conectar al servidor.".into());
             return Task::none();
@@ -549,6 +564,7 @@ pub fn iniciar_con_servidor(app:&mut App,index:usize,jugar:bool,servidor:Option<
         },
     );
     s.pendientes.push_back(Solicitud {
+        actividad,
         instancia: i,
         jugar,
         java,
@@ -609,11 +625,28 @@ fn siguiente(app: &mut App) -> Task<Mensaje> {
     Task::run(
         iced::stream::channel(32, async move |mut output| {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, u64, u64)>(32);
-            let operation = async {
+            let contexto_cancel = cancel.clone();
+            let contexto_id = solicitud.instancia.id.clone();
+            // Mantiene el estado de instalación fuera del stream que iced construye en la ventana.
+            let mut operation = Box::pin(icaro_core::diagnostico_contexto::observar("juego", "preparar", Some(&contexto_id), &contexto_cancel, async {
+                icaro_core::diagnostico_contexto::etapa("reserva_instancia");
+                let actividad=actividad::adquirir(store.clone(),solicitud.instancia.clone(),solicitud.actividad.clone()).await?;
+                let compartida_store = store.clone();
+                let compartida_instancia = solicitud.instancia.clone();
+                icaro_core::diagnostico_contexto::bloqueante(move || {
+                    icaro_core::compartir::vinculos::comprobar_lista(
+                        &compartida_store,
+                        &compartida_instancia,
+                    )
+                    .map_err(icaro_core::diagnostico_contexto::texto)
+                })
+                .await
+                .map_err(|_| "No se pudo comprobar la instancia compartida.".to_string())??;
                 icaro_core::modpacks::instalar(&store, &solicitud.instancia, cancel.clone(), |p| {
                     let _ = tx.try_send((p.etapa.to_string(), p.completados, p.total));
                 })
                 .await?;
+                icaro_core::diagnostico_contexto::etapa("minecraft_loader");
                 let game = minecraft::instalar_con_java(
                     &store,
                     &solicitud.instancia,
@@ -625,7 +658,8 @@ fn siguiente(app: &mut App) -> Task<Mensaje> {
                     },
                 )
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(icaro_core::diagnostico_contexto::texto)?;
+                icaro_core::diagnostico_contexto::etapa("java");
                 let runtime = java::preparar_perfil(
                     &base,
                     &game.perfil_java(),
@@ -637,13 +671,13 @@ fn siguiente(app: &mut App) -> Task<Mensaje> {
                     },
                 )
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(icaro_core::diagnostico_contexto::texto)?;
                 Ok::<_, String>(Preparacion {
+                    actividad:Some(actividad),
                     minecraft: game,
                     java: runtime,
                 })
-            };
-            tokio::pin!(operation);
+            }));
             loop {
                 tokio::select! {
                     Some((text,done,total))=rx.recv()=>{if output.send(m(Accion::Progreso(id.clone(),generation,text,done,total))).await.is_err(){cancel.cancel();let _=(&mut operation).await;break}},
@@ -673,6 +707,7 @@ fn lanzar(app: &mut App, id: String, preparada: Preparacion) -> Task<Mensaje> {
     let (mut config, _) = config(app, &id);
     config.cuentas_locales=Some(crate::estado::directorio(false));
     config.servidor=app.servicios.juego.servidores.remove(&id);
+    if let Some(destino)=&config.servidor { icaro_core::diagnostico::anotar(icaro_core::diagnostico::Gravedad::Info,"juego",&format!("iniciando Minecraft con el servidor {destino}")); }
     let game = match app.servicios.instancias.almacen.juego(&id) {
         Ok(p) => p,
         Err(e) => {
@@ -728,9 +763,13 @@ fn lanzar(app: &mut App, id: String, preparada: Preparacion) -> Task<Mensaje> {
     Task::run(
         iced::stream::channel(64, async move |mut output| {
             let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            let _actividad=preparada.actividad.clone();
             let omitidas = AtomicU64::new(0);
             let fin = Mutex::new(None);
-            let operation = lanzamiento::ejecutar(
+            let contexto_cancel = cancel.clone();
+            let operation = icaro_core::diagnostico_contexto::observar_valor("juego", "ejecutar", Some(&id), &contexto_cancel, async {
+                icaro_core::diagnostico_contexto::etapa("proceso_java");
+                let salida = lanzamiento::ejecutar(
                 &preparada.minecraft,
                 &preparada.java.executable,
                 &game,
@@ -744,7 +783,16 @@ fn lanzar(app: &mut App, id: String, preparada: Preparacion) -> Task<Mensaje> {
                         omitidas.fetch_add(1, Ordering::Relaxed);
                     }
                 },
-            );
+                ).await;
+                match &salida {
+                    Ok(salida) => {
+                        icaro_core::diagnostico_contexto::dato(icaro_core::diagnostico::Campo::CodigoSalida(salida.codigo));
+                        if !salida.exito && !salida.cancelado { icaro_core::diagnostico_contexto::fallo(icaro_core::diagnostico::Causa::Proceso { codigo: salida.codigo }); }
+                    }
+                    Err(error) => icaro_core::diagnostico_contexto::registrar_error(error),
+                }
+                salida
+            }, |r: &Result<lanzamiento::Salida, lanzamiento::Error>| r.as_ref().is_ok_and(|s|s.exito));
             tokio::pin!(operation);
             loop {
                 tokio::select! {
@@ -1189,11 +1237,31 @@ pub fn actualizar(app: &mut App, a: Accion) -> Task<Mensaje> {
             {
                 return Task::none();
             }
+            let mut jugado = None;
             if let Some(p) = app.servicios.juego.procesos.remove(&id) {
                 // También corta el observador de ventana si Java terminó
                 // normalmente: no depende de que Salida sea cancelada.
                 p.cancel.cancel();
+                // Un juego que no llegó a iniciarse no suma tiempo.
+                if result.is_ok() {
+                    jugado = Some(p.desde.elapsed().as_secs());
+                }
             }
+            let tiempo = match jugado {
+                // Al cerrar el launcher una tarea pendiente se perdería: el
+                // registro es pequeño y se escribe aquí directamente.
+                Some(segundos) if app.servicios.juego.cerrando => {
+                    if let Err(e) = app.servicios.instancias.almacen.sumar_tiempo_jugado(&id, segundos) {
+                        app.avisar(format!("No se pudo guardar el tiempo jugado: {e}"));
+                    }
+                    Task::none()
+                }
+                Some(segundos) => crate::estadisticas_reales::actualizar(
+                    app,
+                    crate::estadisticas_reales::Accion::Jugado(id.clone(), segundos),
+                ),
+                None => Task::none(),
+            };
             app.servicios
                 .juego
                 .resultados
@@ -1215,6 +1283,7 @@ pub fn actualizar(app: &mut App, a: Accion) -> Task<Mensaje> {
                 app.avisar(e);
             }
             return Task::batch([
+                tiempo,
                 empezar_retirada(app, &id, g, fallo, false),
                 cerrar_si_listo(app),
             ]);
@@ -1265,6 +1334,28 @@ pub fn actualizar(app: &mut App, a: Accion) -> Task<Mensaje> {
                     p.cerrar_hasta = Some(Instant::now() + std::time::Duration::from_secs(3));
                 }
             }
+        }
+        Accion::CancelarArranque => {
+            let Some((id, _)) = app.servicios.juego.umbral_generacion.clone() else {
+                app.umbral = None;
+                return Task::none();
+            };
+            let s = &mut app.servicios.juego;
+            let preparando = s.trabajos.get(&id).is_some_and(|t| {
+                matches!(t.estado, EstadoDescarga::Activa(_) | EstadoDescarga::EnCola(_) | EstadoDescarga::Pausada(_))
+            });
+            if preparando || s.pendientes.iter().any(|p| p.instancia.id == id) {
+                s.suspender(&id, false);
+                if s.activa.as_deref() != Some(&id) {
+                    listo(app, &id);
+                }
+            }
+            // Un juego que aún no abrió su ventana se cierra sin confirmar.
+            if let Some(p) = app.servicios.juego.procesos.get(&id).filter(|p| !p.ventana_lista) {
+                p.cancel.cancel();
+            }
+            app.avisar("Arranque cancelado.".to_string());
+            return volver_umbral(app);
         }
         Accion::Ventana(id, g, pid, ResultadoVentana::Lista) => {
             if app.servicios.juego.ventana_lista(&id, g, pid) {
@@ -1331,6 +1422,13 @@ pub fn actualizar(app: &mut App, a: Accion) -> Task<Mensaje> {
         Accion::UltimoRegistro => {
             app.servicios.juego.mostrar_ultimo_registro = true;
             return Task::batch([cargar_consola(app), seguir_consola(app)]);
+        }
+        Accion::AbrirRegistros if id_consola(app).as_deref() == Some(ICARO) => {
+            let logs = crate::estado::directorio(false).join("logs");
+            let programa = if cfg!(windows) { "explorer" } else { "xdg-open" };
+            if std::process::Command::new(programa).arg(logs).spawn().is_err() {
+                app.avisar("No se pudo abrir la carpeta de registros.".into());
+            }
         }
         Accion::AbrirRegistros => {
             if let Some(id) = id_consola(app) {
@@ -1404,10 +1502,121 @@ pub fn seguir_consola(app: &App) -> Task<Mensaje> {
     }
 }
 
+/// Fuente de la consola que muestra el registro del propio Ícaro
+/// (`logs/latest.log` de la carpeta de datos) en vez del de una instancia.
+pub const ICARO: &str = "icaro";
+
+/// La consola muestra el registro de Ícaro (fuera del editor).
+pub fn mostrando_icaro(app: &App) -> bool {
+    app.editor.is_none() && app.servicios.juego.consola_seleccionada.as_deref() == Some(ICARO)
+}
+
+/// Acción para abrir el registro de Ícaro en la consola.
+pub fn ver_registro_icaro() -> Mensaje {
+    m(Accion::SeleccionarConsola(ICARO.into()))
+}
+
+/// Lee el registro de Ícaro cada vez que se elige, para ver lo último.
+fn cargar_registro_icaro(app: &mut App) -> Task<Mensaje> {
+    if app.servicios.juego.cargando_registro.as_deref() == Some(ICARO) {
+        return Task::none();
+    }
+    if app.servicios.demo {
+        app.servicios.juego.logs.insert(ICARO.into(), lineas_icaro(MUESTRA_ICARO));
+        return seguir_consola(app);
+    }
+    app.servicios.juego.logs.remove(ICARO);
+    app.servicios.juego.cargando_registro = Some(ICARO.into());
+    let logs = crate::estado::directorio(false).join("logs");
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                leer_registro_icaro(&logs).map(|t| lineas_icaro(&t)).unwrap_or_else(|| {
+                    vec![Linea {
+                        hora: "—".into(),
+                        nivel: Nivel::Info,
+                        mensaje: "Todavía no hay registro de esta sesión.".into(),
+                    }]
+                })
+            })
+            .await
+            .unwrap_or_default()
+        },
+        |lineas| m(Accion::RegistroCargado(ICARO.into(), lineas)),
+    )
+}
+
+fn leer_registro_icaro(logs: &std::path::Path) -> Option<String> {
+    let ruta = logs.join(icaro_core::diagnostico::ARCHIVO_LEGIBLE);
+    let meta = std::fs::symlink_metadata(&ruta).ok()?;
+    if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    std::fs::read_to_string(ruta).ok()
+}
+
+/// `[2026-11-10 02:34:50] [cuenta/INFO]: renovar_sesion: completado en 2713 ms`
+/// → hora `02:34:50`, nivel y `[cuenta] renovar_sesion: …`.
+fn lineas_icaro(texto: &str) -> Vec<Linea> {
+    let mut v: Vec<Linea> = texto
+        .lines()
+        .rev()
+        .take(5000)
+        .map(|l| {
+            let hora = l.get(12..20).filter(|h| h.as_bytes().get(2) == Some(&b':')).unwrap_or("—");
+            let nivel = if l.contains("/ERROR]") {
+                Nivel::Error
+            } else if l.contains("/WARN]") {
+                Nivel::Warn
+            } else {
+                Nivel::Info
+            };
+            let resto = l.get(22..).filter(|_| hora != "—").unwrap_or(l);
+            // «[cuenta/INFO]: texto» → «[cuenta] texto»
+            let mensaje = match resto.split_once("]: ") {
+                Some((cab, msg)) if cab.starts_with('[') => {
+                    let comp = cab.trim_start_matches('[').split('/').next().unwrap_or("");
+                    format!("[{comp}] {msg}")
+                }
+                _ => resto.to_owned(),
+            };
+            Linea { hora: hora.to_owned(), nivel, mensaje }
+        })
+        .collect();
+    v.reverse();
+    v
+}
+
+#[cfg(test)]
+#[test]
+fn el_registro_de_icaro_se_lee_con_hora_nivel_y_componente() {
+    let l = lineas_icaro(MUESTRA_ICARO);
+    assert_eq!(l.len(), 8);
+    assert_eq!((l[0].hora.as_str(), l[0].nivel), ("02:34:49", Nivel::Info));
+    assert!(l[0].mensaje.starts_with("[launcher] Ícaro 0.4.1"));
+    assert_eq!(l[4].nivel, Nivel::Warn);
+    assert_eq!(l[5].nivel, Nivel::Error);
+    assert!(l[5].mensaje.starts_with("[nucleo] No se pudo leer C:"));
+    let suelta = lineas_icaro("texto sin formato");
+    assert_eq!((suelta[0].hora.as_str(), suelta[0].mensaje.as_str()), ("—", "texto sin formato"));
+}
+
+const MUESTRA_ICARO: &str = "[2026-11-10 02:34:49] [launcher/INFO]: Ícaro 0.4.1 (compilación 0) en windows · sesión 588c1651bc018065
+[2026-11-10 02:34:50] [actualizador/INFO]: comprobar: completado en 519 ms
+[2026-11-10 02:34:50] [cuenta/INFO]: renovar_sesion › xbox
+[2026-11-10 02:34:53] [cuenta/INFO]: renovar_sesion: completado en 2713 ms
+[2026-11-10 02:35:10] [mods/WARN]: sincronizar: quedó sin terminar · mods.rs:412
+[2026-11-10 02:35:12] [nucleo/ERROR]: No se pudo leer C:\\Users\\Ana\\AppData\\Roaming\\Icaro\\instances\\26.3\\minecraft\\mods\\sodium.jar: Acceso denegado. (os error 5) · mods_reales.rs:388
+[2026-11-10 02:35:12] [aviso/ERROR]: No se pudo instalar Sodium: Acceso denegado. · launcher.rs:566
+[2026-11-10 02:36:01] [juego/INFO]: preparar: completado en 2140 ms";
+
 pub fn cargar_consola(app: &mut App) -> Task<Mensaje> {
     let Some(id) = id_consola(app) else {
         return Task::none();
     };
+    if id == ICARO {
+        return cargar_registro_icaro(app);
+    }
     if app.servicios.juego.logs.contains_key(&id)
         || app.servicios.juego.procesos.contains_key(&id)
         || app.servicios.juego.cargando_registro.as_deref() == Some(&id)
@@ -1488,6 +1697,30 @@ fn lineas_guardadas(text: &str) -> Vec<Linea> {
 
 fn exportar_registro(app: &App) -> Task<Mensaje> {
     let id = id_consola(app);
+    if id.as_deref() == Some(ICARO) {
+        let logs = crate::estado::directorio(false).join("logs");
+        return Task::perform(
+            async move {
+                let file = rfd::AsyncFileDialog::new()
+                    .set_title("Exportar registro de Ícaro")
+                    .set_file_name("icaro-latest.log")
+                    .add_filter("Registro de texto", &["log", "txt"])
+                    .save_file()
+                    .await?;
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        let texto = leer_registro_icaro(&logs).ok_or("No hay registro de esta sesión.")?;
+                        std::fs::write(file.path(), texto).map_err(|_| "No se pudo guardar el registro.")?;
+                        Ok(file.path().to_owned())
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("No se pudo guardar el registro."))
+                    .map_err(|e: &str| e.to_owned()),
+                )
+            },
+            |result| result.map_or(Mensaje::Nada, |r| m(Accion::RegistroExportado(r))),
+        );
+    }
     let game = id
         .as_ref()
         .and_then(|id| app.servicios.instancias.almacen.juego(id).ok());
@@ -1747,9 +1980,12 @@ pub fn consola(app: &App) -> Element<'_, Mensaje> {
     let p = app.paleta();
     let id = id_consola(app);
     let instancia = id.as_ref().and_then(|id| registro(app, id));
-    let nombre = instancia
-        .as_ref()
-        .map_or("Minecraft", |i| i.nombre.as_str());
+    let es_icaro = id.as_deref() == Some(ICARO);
+    let nombre = if es_icaro {
+        "Ícaro"
+    } else {
+        instancia.as_ref().map_or("Minecraft", |i| i.nombre.as_str())
+    };
     let content = consola::consola_viva(
         p,
         lineas(app),
@@ -1787,6 +2023,12 @@ pub fn consola(app: &App) -> Element<'_, Mensaje> {
         })
         .collect();
     opciones.sort_by_key(|i| !i.ejecutando);
+    // El registro del propio launcher, siempre al final de la lista.
+    opciones.push(OpcionConsola {
+        id: ICARO.into(),
+        nombre: "Ícaro (registro del launcher)".into(),
+        ejecutando: false,
+    });
     let elegida = opciones
         .iter()
         .find(|i| Some(&i.id) == id.as_ref())
@@ -1811,7 +2053,7 @@ pub fn consola(app: &App) -> Element<'_, Mensaje> {
     let en_ejecucion = id
         .as_ref()
         .is_some_and(|id| app.servicios.juego.procesos.contains_key(id));
-    let content: Element<Mensaje> = if en_ejecucion || app.servicios.juego.mostrar_ultimo_registro {
+    let content: Element<Mensaje> = if es_icaro || en_ejecucion || app.servicios.juego.mostrar_ultimo_registro {
         content
     } else {
         let ultima = id.as_ref().and_then(|id| app.servicios.juego.resultados.get(id))
@@ -2076,6 +2318,14 @@ pub fn instalaciones_java(app: &App) -> Vec<icaro_ui::editor::InstalacionJava> {
 /// Datos aislados para capturar los widgets reales; no ejecuta tareas ni usa
 /// cuentas, red, archivos del usuario o procesos externos.
 pub fn preparar_diseno(app: &mut App, scene: &str) {
+    // juego-consola-icaro: Consola con el registro del propio launcher.
+    if scene == "juego-consola-icaro" {
+        app.seccion = icaro_ui::shell::Seccion::Consola;
+        app.editor = None;
+        app.servicios.juego.consola_seleccionada = Some(ICARO.into());
+        app.servicios.juego.logs.insert(ICARO.into(), lineas_icaro(MUESTRA_ICARO));
+        return;
+    }
     let cantidad = if scene == "juego-descargas" { 4 } else { 1 };
     let nombres = ["Supervivencia", "Creativo", "Pruebas", "Vanilla 1.20.4"];
     let registros: Vec<_> = (0..cantidad)
@@ -2189,6 +2439,7 @@ pub fn preparar_diseno(app: &mut App, scene: &str) {
                 );
                 if n == 2 {
                     app.servicios.juego.pendientes.push_back(Solicitud {
+                        actividad:None,
                         instancia,
                         jugar: false,
                         java: None,
@@ -2512,6 +2763,7 @@ mod tests {
             .trabajos
             .insert("c".into(), trabajo(EstadoDescarga::Completada));
         estado.pendientes.push_back(Solicitud {
+            actividad:None,
             instancia: Instancia {
                 id: "b".into(),
                 nombre: "Otra".into(),

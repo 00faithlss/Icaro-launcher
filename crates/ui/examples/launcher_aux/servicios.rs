@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub struct Estado {
+    pub compartir:crate::compartir_real::Estado,
     pub sincronizacion:crate::sincronizacion_real::Estado,
     pub red_privada:crate::red_privada_real::Estado,
     pub servidores:crate::servidores_reales::Estado,
@@ -38,6 +39,7 @@ pub struct Estado {
     pub instancias: crate::instancias_reales::Estado,
     pub demo: bool,
     pub session: Option<Arc<Session>>,
+    perfil_recordado: Option<String>,
     pub local: crate::cuenta_sin_conexion::Estado,
     vault: Arc<Vault>,
     pub(crate) catalog: Result<Catalog, modrinth::Error>,
@@ -60,6 +62,8 @@ pub struct Estado {
     pub(crate) minecraft: String,
     pub(crate) loader: String,
     pub order: Order,
+    /// Resultados del catálogo por página: 20, 30, 50 o 100.
+    pub por_pagina: u32,
     pub(crate) tags: Option<Tags>,
     tags_busy: bool,
     tags_error: Option<String>,
@@ -76,6 +80,7 @@ impl Default for Estado {
 impl Estado {
     pub fn nuevo(demo: bool) -> Self {
         Self {
+            compartir:Default::default(),
             sincronizacion:Default::default(),
             red_privada:Default::default(),
             servidores:Default::default(),
@@ -86,6 +91,7 @@ impl Estado {
             dependencias: Default::default(),
             demo,
             session: None,
+            perfil_recordado: None,
             local: Default::default(),
             vault: Arc::new(Vault::default()),
             catalog: Catalog::new().map(|catalog| {
@@ -113,6 +119,7 @@ impl Estado {
             minecraft: "Todas las versiones".into(),
             loader: "Todos los loaders".into(),
             order: Order::Relevance,
+            por_pagina: modrinth::PAGE_SIZE,
             tags: None,
             tags_busy: false,
             tags_error: None,
@@ -136,11 +143,13 @@ impl Estado {
         if self.demo {
             demo_name
         } else if self.restoring {
-            "Recuperando sesión…"
+            self.perfil_recordado.as_deref().unwrap_or("Recuperando sesión…")
         } else {
             self.session
                 .as_ref()
-                .map_or("Sin cuenta", |s| s.profile.name.as_str())
+                .map(|s| s.profile.name.as_str())
+                .or(self.perfil_recordado.as_deref())
+                .unwrap_or("Sin cuenta")
         }
     }
     pub fn cancel(&mut self) {
@@ -148,6 +157,7 @@ impl Estado {
             cancel.cancel();
         }
         self.auth_id = self.vault.invalidate();
+        self.perfil_recordado = None;
         self.auth_busy = false;
         self.restoring = false;
         self.progress = None;
@@ -196,11 +206,14 @@ pub enum Accion {
     Logout,
     Renovar,
     Progreso(u64, FaseAcceso),
+    PerfilRecordado(u64, String),
     Autenticada(u64, Result<Option<Arc<Session>>, String>, bool),
     Cerrada(u64, Result<(), String>),
     Consulta(String),
     Buscar,
     Pagina(u32),
+    /// Cambia los resultados por página y vuelve a la primera.
+    PorPagina(u32),
     Buscada(u64, Result<Results, String>),
     Proyecto(String),
     ProyectoVersiones(String),
@@ -341,6 +354,9 @@ pub(crate) fn begin_auth(app: &mut App, restore: bool) -> Task<Mensaje> {
                 let read_vault = vault.clone();
                 match tokio::task::spawn_blocking(move || read_vault.load()).await {
                     Ok(Ok(Some(record))) => {
+                        if let Some(nombre) = record.profile_name {
+                            let _ = output.send(Accion::PerfilRecordado(id, nombre)).await;
+                        }
                         match auth::refresh_with_progress(record.refresh, cancel, &progress).await {
                             Ok(session) if session.profile.id == record.profile_id => {
                                 Ok(Some(session))
@@ -444,6 +460,7 @@ fn context(app: &App) -> Search {
         minecraft,
         loader,
         offset: 0,
+        limit: app.servicios.por_pagina,
         order: app.servicios.order,
     }
 }
@@ -1211,6 +1228,7 @@ pub fn actualizar(app: &mut App, action: Accion) -> Task<Mensaje> {
             app.servicios.juego.cancelar_todo();
             app.servicios.cancel();
             app.servicios.session = None;
+            app.servicios.perfil_recordado = None;
             app.servicios.remembered = false;
             app.sesion.estado = EstadoSesion::SinConexion;
             app.sesion.menu = false;
@@ -1238,6 +1256,10 @@ pub fn actualizar(app: &mut App, action: Accion) -> Task<Mensaje> {
                 app.avisar("Sesión cerrada y credenciales guardadas eliminadas.".into());
             }
         }
+        Accion::PerfilRecordado(id, nombre) if id == app.servicios.auth_id && app.servicios.restoring => {
+            app.servicios.perfil_recordado = Some(nombre);
+            if app.pantalla == Some(pantallas::Pantalla::Primera) { app.pantalla = None; }
+        }
         Accion::Progreso(id, phase) if id == app.servicios.auth_id && app.servicios.auth_busy => {
             let volver = app.pantalla == Some(pantallas::Pantalla::Codigo)
                 && !app.servicios.progress.is_some_and(|p| p.paso().is_some())
@@ -1258,6 +1280,7 @@ pub fn actualizar(app: &mut App, action: Accion) -> Task<Mensaje> {
             app.servicios.auth_cancel = None;
             match result {
                 Ok(session) => {
+                    if session.is_none() { app.servicios.perfil_recordado = None; }
                     app.servicios.remembered = stored;
                     if app.servicios.session.as_ref().map(|s| &s.profile.id) != session.as_ref().map(|s| &s.profile.id) {
                         app.sesion.cuenta.invalidar(); app.sesion.subiendo=None; app.sesion.textura=None;
@@ -1283,13 +1306,13 @@ pub fn actualizar(app: &mut App, action: Accion) -> Task<Mensaje> {
                 Err(error) => {
                     app.servicios.auth_error = Some(error);
                     app.sesion.cuenta.invalidar(); app.sesion.subiendo=None;
-                    if app.servicios.session.is_some() {
+                    if app.servicios.session.is_some() || (restoring && app.servicios.perfil_recordado.is_some()) {
                         app.servicios.session = None;
                         app.sesion.estado = EstadoSesion::Vencida;
                     }
                 }
             }
-            if restoring && app.servicios.session.is_none()
+            if restoring && app.servicios.session.is_none() && app.servicios.perfil_recordado.is_none()
                 && !(app.pantalla == Some(pantallas::Pantalla::Actualizacion) && app.actualizacion.resultado.is_some()) {
                 app.pantalla = Some(pantallas::Pantalla::Primera);
             }
@@ -1308,6 +1331,10 @@ pub fn actualizar(app: &mut App, action: Accion) -> Task<Mensaje> {
         }
         Accion::Buscar => return buscar(app, 0, false),
         Accion::Pagina(offset) => return buscar(app, offset, false),
+        Accion::PorPagina(n) if POR_PAGINA.contains(&n) && n != app.servicios.por_pagina => {
+            app.servicios.por_pagina = n;
+            return buscar(app, 0, false);
+        }
         Accion::Buscada(id, result) if id == app.servicios.search_id => {
             app.servicios.busy = false;
             match result {
@@ -1607,11 +1634,84 @@ pub fn account_view(app: &App) -> Element<'_, Mensaje> {
     crate::cuenta_real::vista(app)
 }
 
+/// MenuCuenta: unido al bloque de cuenta de la barra lateral, crece hacia
+/// arriba. «Jugar como» con todas las cuentas (la activa con check), agregar
+/// cuentas, Cuenta y skin, y cerrar sesión en rojo con el nombre activo.
+pub fn menu_cuenta(app: &App) -> Option<icaro_ui::instancias::MenuTarjeta<'_, Mensaje>> {
+    use icaro_ui::superficies::ElementoMenu;
+    if !app.sesion.menu || app.servicios.local.abierta {
+        return None;
+    }
+    let p = app.paleta();
+    let ocupada = app.servicios.auth_busy;
+    // Con Minecraft abierto no se cambia de cuenta.
+    let jugando = !app.servicios.juego.procesos.is_empty();
+    let mut e: Vec<ElementoMenu<Mensaje>> = vec![ElementoMenu::Rotulo("Jugar como".into())];
+    let mut cuenta = |nombre: String, tipo: &'static str, marcada: bool, al_pulsar: Option<Mensaje>| {
+        e.push(ElementoMenu::Marcada {
+            texto: nombre.into(),
+            detalle: Some(tipo.into()),
+            marcada,
+            mensaje: if marcada { al_pulsar } else { al_pulsar.filter(|_| !jugando && !ocupada) },
+        });
+    };
+    let activa_nombre;
+    if app.servicios.demo {
+        activa_nombre = app.servicios.nombre(app.sesion.estado.nombre()).to_owned();
+        cuenta(activa_nombre.clone(), "Microsoft", true, Some(Mensaje::Ses(crate::sesion::Accion::Gestionar)));
+        cuenta("Pato_Lucas".into(), "Sin conexión", false, Some(Mensaje::Ses(crate::sesion::Accion::Menu(false))));
+    } else {
+        activa_nombre = app.servicios.nombre("Sin cuenta").to_owned();
+        let local = app.servicios.session.as_ref().is_some_and(|s| s.es_local());
+        if app.servicios.session.is_some() && !local {
+            cuenta(activa_nombre.clone(), "Microsoft", true, Some(Mensaje::Ses(crate::sesion::Accion::Gestionar)));
+        }
+        if local {
+            if let Some(ms) = &app.servicios.local.microsoft {
+                cuenta(ms.profile.name.clone(), "Microsoft", false, Some(crate::cuenta_sin_conexion::m(crate::cuenta_sin_conexion::Accion::UsarMicrosoft)));
+            }
+        }
+        for nombre in &app.servicios.local.cuentas.nombres {
+            let marcada = app.servicios.session.as_ref().is_some_and(|s| s.es_local() && s.profile.name == *nombre);
+            cuenta(nombre.clone(), "Sin conexión", marcada, Some(crate::cuenta_sin_conexion::m(crate::cuenta_sin_conexion::Accion::Usar(nombre.clone()))));
+        }
+    }
+    if jugando {
+        e.push(ElementoMenu::Rotulo("Cierra el juego para cambiar de cuenta".into()));
+    }
+    e.push(ElementoMenu::Separador);
+    e.push(ElementoMenu::Opcion {
+        icono: Icono::UsuarioMas, texto: "Agregar cuenta Microsoft".into(), atajo: None, peligro: false,
+        mensaje: if ocupada { Mensaje::Nada } else { m(Accion::Login) },
+    });
+    e.push(ElementoMenu::Opcion {
+        icono: Icono::Usuario, texto: "Añadir cuenta sin conexión".into(), atajo: None, peligro: false,
+        mensaje: crate::cuenta_sin_conexion::m(crate::cuenta_sin_conexion::Accion::Abrir),
+    });
+    e.push(ElementoMenu::Opcion {
+        icono: Icono::Ajustes, texto: "Cuenta y skin".into(), atajo: Some("Ctrl ,"), peligro: false,
+        mensaje: Mensaje::Ses(crate::sesion::Accion::Gestionar),
+    });
+    if app.servicios.demo || app.servicios.session.is_some() {
+        e.push(ElementoMenu::Separador);
+        e.push(ElementoMenu::Opcion {
+            icono: Icono::Salir, texto: format!("Cerrar sesión de {activa_nombre}").into(), atajo: None, peligro: true,
+            mensaje: Mensaje::Ses(crate::sesion::Accion::CerrarSesion),
+        });
+    }
+    Some(icaro_ui::instancias::MenuTarjeta {
+        contenido: icaro_ui::superficies::menu_contextual_ancho(p, e, 320.0),
+        cerrar: Mensaje::Ses(crate::sesion::Accion::Menu(false)),
+        progreso: if app.reducir { 1.0 } else { crate::sesion::progreso_menu(app) },
+    })
+}
+
 pub fn selector<'a>(app: &'a App, window: Element<'a, Mensaje>) -> Element<'a, Mensaje> {
     if app.servicios.local.abierta {
         return icaro_ui::superficies::con_velo(app.paleta(), window, crate::cuenta_sin_conexion::vista(app), crate::cuenta_sin_conexion::m(crate::cuenta_sin_conexion::Accion::Cerrar));
     }
-    if !app.sesion.menu {
+    // El menú de cuenta va unido al bloque de la barra lateral (MenuCuenta).
+    if !app.sesion.menu || app.pantalla.is_none() {
         return window;
     }
     let p = app.paleta();
@@ -1678,6 +1778,9 @@ pub fn selector<'a>(app: &'a App, window: Element<'a, Mensaje>) -> Element<'a, M
     ]
     .into()
 }
+
+/// Opciones de resultados por página del catálogo.
+pub const POR_PAGINA: [u32; 4] = [20, 30, 50, 100];
 
 pub fn store_view(app: &App) -> Element<'_, Mensaje> {
     let p = app.paleta();
@@ -1924,7 +2027,7 @@ pub fn store_view(app: &App) -> Element<'_, Mensaje> {
                         "Anterior",
                         Variante::Secundario,
                         (results.offset > 0 && !s.busy).then(|| m(Accion::Pagina(
-                            results.offset.saturating_sub(modrinth::PAGE_SIZE)
+                            results.offset.saturating_sub(results.limit.max(1))
                         )))
                     ),
                     componentes::boton(
@@ -1935,7 +2038,7 @@ pub fn store_view(app: &App) -> Element<'_, Mensaje> {
                             < results.total_hits
                             && !s.busy)
                             .then(|| m(Accion::Pagina(
-                                results.offset.saturating_add(modrinth::PAGE_SIZE)
+                                results.offset.saturating_add(results.limit.max(1))
                             )))
                     ),
                 ]
@@ -1967,6 +2070,45 @@ pub fn store_view(app: &App) -> Element<'_, Mensaje> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn perfil_recordado_no_autentica_y_descarta_respuestas_antiguas() {
+        let (mut app, _) = crate::iniciar_con_guardado(Seccion::Instancias,false,None,false,Estado::nuevo(false),None);
+        app.servicios.restoring = true;
+        let id = app.servicios.auth_id;
+        let _ = actualizar(&mut app, Accion::PerfilRecordado(id.wrapping_add(1), "Otro".into()));
+        assert_eq!(app.servicios.nombre("demo"), "Recuperando sesión…");
+        let _ = actualizar(&mut app, Accion::PerfilRecordado(id, "Jugador".into()));
+        assert_eq!(app.servicios.nombre("demo"), "Jugador");
+        assert!(app.servicios.session.is_none());
+        assert_eq!(app.pantalla, None);
+    }
+    #[test]
+    fn cancelar_recuperacion_borra_perfil_y_rechaza_eventos_tardios() {
+        let (mut app, _) = crate::iniciar_con_guardado(Seccion::Instancias,false,None,false,Estado::nuevo(false),None);
+        let id = app.servicios.auth_id;
+        app.servicios.restoring = true;
+        let _ = actualizar(&mut app, Accion::PerfilRecordado(id, "Jugador".into()));
+        app.servicios.cancel();
+        let _ = actualizar(&mut app, Accion::PerfilRecordado(id, "Jugador".into()));
+        assert!(app.servicios.perfil_recordado.is_none());
+        assert!(app.servicios.session.is_none());
+        assert_eq!(app.servicios.nombre("demo"), "Sin cuenta");
+    }
+
+    #[test]
+    fn perfil_recordado_permanece_visible_si_falla_la_renovacion() {
+        let (mut app, _) = crate::iniciar_con_guardado(Seccion::Instancias,false,None,false,Estado::nuevo(false),None);
+        let id = app.servicios.auth_id;
+        app.servicios.restoring = true;
+        let _ = actualizar(&mut app, Accion::PerfilRecordado(id, "Jugador".into()));
+        let _ = actualizar(&mut app, Accion::Autenticada(id, Err("Sin conexión".into()), false));
+        assert_eq!(app.pantalla, None);
+        assert_eq!(app.servicios.nombre("demo"), "Jugador");
+        assert!(app.servicios.session.is_none());
+        assert!(matches!(app.sesion.estado, EstadoSesion::Vencida));
+        assert!(app.servicios.auth_error.is_some());
+    }
+
     #[test]
     fn el_resultado_de_actualizacion_sigue_visible_sin_cuenta_recuperada() {
         let (mut app,_) = crate::iniciar_con_guardado(Seccion::Instancias,false,None,false,Estado::nuevo(false),None);
@@ -2431,6 +2573,27 @@ mod tests {
         let _ = crate::vista(&real);
         let _ = crate::mods_reales::actualizar(&mut real, crate::mods_reales::Accion::Cancelar);
         assert!(real.servicios.mods.confirmacion.is_none());
+        // Una actualización parcial termina, guarda el resto y nombra el mod que falló.
+        let operacion = real.servicios.mods.operacion;
+        real.servicios.mods.busy = Some(created.id.clone());
+        let _ = crate::mods_reales::actualizar(
+            &mut real,
+            crate::mods_reales::Accion::Terminada(
+                created.id.clone(),
+                operacion,
+                Ok(vec![("Sodium".into(), "El archivo descargado no coincide.".into())]),
+            ),
+        );
+        assert!(real.servicios.mods.busy.is_none());
+        let aviso = &real.avisos.entradas().last().unwrap().aviso;
+        assert!(aviso.error && aviso.texto.contains("Se guardaron los demás mods"));
+        assert!(aviso.texto.contains("Sodium: El archivo descargado no coincide."));
+        // Mods por página: solo valores admitidos y la búsqueda los usa.
+        let _ = actualizar(&mut real, Accion::PorPagina(30));
+        assert_eq!(real.servicios.por_pagina, 30);
+        assert_eq!(context(&real).limit, 30);
+        let _ = actualizar(&mut real, Accion::PorPagina(7));
+        assert_eq!(real.servicios.por_pagina, 30);
         // Ver página conserva la ficha rápida; cerrarla devuelve a los mods.
         let _ = crate::actualizar_estado(&mut real, Mensaje::PanelMod(Some(original.0.id.clone())));
         let generation = real.servicios.search_id;

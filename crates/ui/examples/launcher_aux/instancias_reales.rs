@@ -752,7 +752,11 @@ pub fn crear(app: &mut App) -> Task<Mensaje> {
     } else {
         s.nombre.trim().into()
     };
-    let portada = s.portada.min(3) as u8;
+    let portada = s.portada.min(pantallas::PORTADAS.len() - 1) as u8;
+    // La imagen propia se guarda junto a la instancia recién creada.
+    let propia = (s.portada == pantallas::PORTADAS.len())
+        .then(|| s.portada_propia.as_ref().map(|(png, _)| png.clone()))
+        .flatten();
     let loader = pantallas::LOADERS[s.loader.min(4)].0.to_lowercase();
     let loader_version = app.servicios.instancias.loader_elegida.clone().or_else(|| {
         app.servicios
@@ -777,6 +781,14 @@ pub fn crear(app: &mut App) -> Task<Mensaje> {
                 if let Some(v) = loader_version {
                     if let Err(e) =
                         icaro_core::versiones_instancia::guardar_loader(&store, &record, &v)
+                    {
+                        let _ = store.eliminar(&record.id);
+                        return Err(e);
+                    }
+                }
+                if let Some(png) = &propia {
+                    if let Err(e) =
+                        icaro_core::icono_instancia::guardar_portada(&store, &record.id, Some(png))
                     {
                         let _ = store.eliminar(&record.id);
                         return Err(e);
@@ -1077,6 +1089,14 @@ pub fn actualizar(app: &mut App, action: Accion) -> Task<Mensaje> {
             match result {
                 Ok(i) => {
                     let name = i.nombre.clone();
+                    // La portada propia ya está en memoria: no hace falta releerla.
+                    if let Some((_, handle)) = app.asistente.as_ref().and_then(|s| {
+                        (s.portada == pantallas::PORTADAS.len())
+                            .then_some(s.portada_propia.as_ref())
+                            .flatten()
+                    }) {
+                        app.iconos.portadas.insert(i.id.clone(), handle.clone());
+                    }
                     crate::lista_instancias()
                         .lock()
                         .unwrap()
@@ -1140,6 +1160,79 @@ pub fn renombrar(app: &mut App, nombre: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, debug_assertions))]
+    #[test]
+    fn crear_instancia_prepara_con_pila_acotada() {
+        const HIJO: &str = "ICARO_PRUEBA_CREACION_PILA";
+        if std::env::var_os(HIJO).is_none() {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let raiz = std::env::temp_dir()
+                .join(format!("icaro-prueba-creacion-{}-{nonce}", std::process::id()));
+            let salida = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "instancias_reales::tests::crear_instancia_prepara_con_pila_acotada",
+                    "--nocapture",
+                ])
+                .env(HIJO, "1")
+                .env("APPDATA", raiz)
+                .output()
+                .unwrap();
+            assert!(
+                salida.status.success(),
+                "{}\n{}\n{}",
+                salida.status,
+                String::from_utf8_lossy(&salida.stdout),
+                String::from_utf8_lossy(&salida.stderr)
+            );
+            return;
+        }
+        let (mut app, _) = crate::iniciar_con_guardado(
+            icaro_ui::shell::Seccion::Instancias,
+            false,
+            None,
+            false,
+            crate::servicios::Estado::nuevo(true),
+            None,
+        );
+        app.servicios.demo = false;
+        *crate::lista_instancias().lock().unwrap() = Vec::new();
+        app.grupos.clear();
+        app.configs.clear();
+        let almacen = Almacen::nuevo(crate::estado::directorio(false).join("instances"));
+        let nueva = almacen.crear("Prueba de creación", "26.3", 0).unwrap();
+        app.servicios.instancias.almacen = almacen;
+        let id = nueva.id.clone();
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("creacion-ventana".into())
+                // La pila del hilo principal también contiene el bucle de ventana.
+                .stack_size(256 * 1024)
+                .spawn_scoped(scope, || {
+                    eprintln!("instancia guardada, preparando el juego");
+                    let _ = crate::actualizar(
+                        &mut app,
+                        Mensaje::Instancias(Accion::Creada(Ok(nueva))),
+                    );
+                    assert!(app.servicios.juego.ocupada(&id));
+                    assert!(app
+                        .servicios
+                        .instancias
+                        .almacen
+                        .configuracion(&id)
+                        .unwrap()
+                        .is_some());
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        });
+    }
+
     fn selector() -> App {
         let (mut app, _) = crate::iniciar_con_guardado(
             icaro_ui::shell::Seccion::Instancias,

@@ -6,9 +6,14 @@ use icaro_ui::{componentes::{self, Estado}, fuentes, iconos::Icono, progreso, su
 use iced::{widget::{column, container, row, text, Space}, Element, Length};
 
 pub fn vista<'a>(app: &'a App, scene: &str) -> Option<Element<'a, Mensaje>> {
+    if scene.starts_with("compartir-controlador") || scene.starts_with("compartir-cierre-real") {return None;}
+    if scene.starts_with("compartir-") { return crate::compartir_diseno::vista(app, scene); }
     let p = app.paleta();
     let vista: Element<'a, Mensaje> = match scene {
         "picar" => return None,
+        "arranque-ajuste" => return Some(iced::widget::container(crate::arranque_real::seccion(app))
+            .padding([24., 48.]).width(iced::Length::Fill).height(iced::Length::Fill)
+            .style(icaro_ui::estilo::bloque(p.bg)).into()),
         "apariencia" => componentes::apariencia(p, app.tema, app.aj.metal, app.aj.escala,
             Mensaje::Tema, |i| Mensaje::Pant(crate::pantallas::Accion::Metal(i)),
             |v| Mensaje::Pant(crate::pantallas::Accion::Escala(v))),

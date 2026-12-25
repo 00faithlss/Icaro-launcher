@@ -36,6 +36,9 @@ const PLATAFORMA: &str = "windows-x86_64";
 pub struct Nota {
     pub tipo: String,
     pub texto: String,
+    /// Título corto de una función nueva, opcional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub titulo: Option<String>,
 }
 #[derive(Debug, Clone, Deserialize)]
 struct Manifest {
@@ -44,6 +47,12 @@ struct Manifest {
     compilacion: u64,
     #[serde(default)]
     notas: Vec<Nota>,
+    /// Motivo, solo si la versión corrige un fallo que daña datos o seguridad.
+    #[serde(default)]
+    importante: Option<String>,
+    /// Esquema de datos que sabe leer (ver `copias::ESQUEMA`); 1 si falta.
+    #[serde(default = "esquema_inicial")]
+    esquema: u32,
     plataformas: BTreeMap<String, Artefacto>,
 }
 #[derive(Debug, Clone, Deserialize)]
@@ -75,6 +84,12 @@ pub struct Disponible {
     #[serde(default)]
     instalador: bool,
     pub notas: Vec<Nota>,
+    /// Motivo de una actualización importante; las demás no lo traen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importante: Option<String>,
+    /// Esquema de datos de esa versión.
+    #[serde(default = "esquema_inicial")]
+    pub esquema: u32,
     pub bytes: u64,
     url: String,
     sha256: String,
@@ -147,7 +162,7 @@ fn cliente() -> Result<reqwest::Client, Error> {
         .redirect(reqwest::redirect::Policy::limited(5))
         .user_agent(crate::http::USER_AGENT)
         .build()
-        .map_err(|_| Error::Red)
+        .map_err(|e| registro::red(e))
 }
 fn numeros(v: &str) -> Option<[u64; 3]> {
     let partes: Vec<_> = v.strip_prefix('v').unwrap_or(v).split('.').collect();
@@ -196,6 +211,8 @@ fn elegir(releases: Vec<Release>, canal: Canal) -> Option<Release> {
         .max_by_key(|(orden, _)| *orden)
         .map(|(_, r)| r)
 }
+
+mod registro;
 
 /// Una instalación registrada solo se actualiza con su instalador completo.
 pub fn instalada() -> bool {
@@ -247,7 +264,7 @@ fn resolver_compilacion(
     {
         return Err(Error::Datos);
     }
-    if version < actual || (version == actual && manifest.compilacion <= compilacion_actual) {
+    if version < actual || (version == actual && ((canal == Canal::Beta && !beta) || manifest.compilacion <= compilacion_actual)) {
         return Ok(None);
     }
     let artefacto = manifest
@@ -270,8 +287,11 @@ fn resolver_compilacion(
         || !asset_valido(&asset.browser_download_url, &release.tag_name, &asset.name)
         || manifest.notas.len() > 200
         || manifest.notas.iter().any(|n| {
-            n.texto.len() > 4096 || !matches!(n.tipo.as_str(), "nuevo" | "mejora" | "correccion")
+            n.texto.len() > 4096
+                || n.titulo.as_ref().is_some_and(|t| t.len() > 200)
+                || !matches!(n.tipo.as_str(), "nuevo" | "mejora" | "correccion")
         })
+        || manifest.importante.as_ref().is_some_and(|m| m.len() > 1024)
     {
         return Err(Error::Datos);
     }
@@ -281,10 +301,23 @@ fn resolver_compilacion(
         beta,
         instalador,
         notas: manifest.notas,
+        importante: manifest.importante.filter(|m| !m.trim().is_empty()),
+        esquema: manifest.esquema,
         bytes: asset.size,
         url: asset.browser_download_url.clone(),
         sha256: artefacto.sha256.to_ascii_lowercase(),
     }))
+}
+
+fn esquema_inicial() -> u32 {
+    1
+}
+
+/// La versión estable publicada, aunque sea anterior a la instalada: es el
+/// destino de «Volver ahora» desde una beta. Las demás comprobaciones nunca
+/// ofrecen versiones menores.
+pub async fn estable_publicada() -> Result<Option<Disponible>, Error> {
+    comprobar_canal("0.0.0", 0, Canal::Estable).await
 }
 
 /// Sin releases publicadas (404) es un resultado normal, no una actualización ficticia.
@@ -301,13 +334,21 @@ pub async fn comprobar_canal(
     compilacion_actual: u64,
     canal: Canal,
 ) -> Result<Option<Disponible>, Error> {
+    registro::medir("comprobar", comprobar_canal_interno(actual, compilacion_actual, canal)).await
+}
+
+async fn comprobar_canal_interno(
+    actual: &str,
+    compilacion_actual: u64,
+    canal: Canal,
+) -> Result<Option<Disponible>, Error> {
     let client = cliente()?;
     let respuesta = client
         .get(if canal == Canal::Beta { RELEASES } else { RELEASE })
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|_| Error::Red)?;
+        .map_err(|e| registro::red(e))?;
     if respuesta.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -315,9 +356,11 @@ pub async fn comprobar_canal(
         return Err(Error::Red);
     }
     let release = if canal == Canal::Beta {
-        let releases: Vec<Release> = crate::http::body_json(respuesta, "GitHub", 8 * 1024 * 1024)
+        let mut releases: Vec<Release> = crate::http::body_json(respuesta, "GitHub", 8 * 1024 * 1024)
             .await
             .map_err(|_| Error::Datos)?;
+        let version_actual = numeros(actual).ok_or(Error::Datos)?;
+        releases.retain(|r| r.prerelease || leer_tag(&r.tag_name).is_none_or(|(version, _, _)| version != version_actual));
         match elegir(releases, canal) {
             Some(release) => release,
             None => return Ok(None),
@@ -344,7 +387,7 @@ pub async fn comprobar_canal(
         .get(&asset.browser_download_url)
         .send()
         .await
-        .map_err(|_| Error::Red)?;
+        .map_err(|e| registro::red(e))?;
     if !respuesta.status().is_success() {
         return Err(Error::Red);
     }
@@ -462,6 +505,10 @@ fn recuperar_descarga(raiz: &Path, disponible: &Disponible) -> Option<Preparada>
 
 /// Reutiliza una descarga íntegra o descarga a un temporal antes de preparar el reemplazo.
 pub async fn descargar<F: Fn(u64, u64)>(d: Disponible, progreso: F) -> Result<Preparada, Error> {
+    registro::medir("descargar_verificar", descargar_interno(d, progreso)).await
+}
+
+async fn descargar_interno<F: Fn(u64, u64)>(d: Disponible, progreso: F) -> Result<Preparada, Error> {
     validar_descarga(&d)?;
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err(Error::Plataforma);
@@ -483,7 +530,7 @@ pub async fn descargar<F: Fn(u64, u64)>(d: Disponible, progreso: F) -> Result<Pr
             .get(&d.url)
             .send()
             .await
-            .map_err(|_| Error::Red)?;
+            .map_err(|e| registro::red(e))?;
         if !respuesta.status().is_success() {
             return Err(Error::Red);
         }
@@ -491,6 +538,8 @@ pub async fn descargar<F: Fn(u64, u64)>(d: Disponible, progreso: F) -> Result<Pr
             return Err(Error::Integridad);
         }
         rechazar_enlaces(&temporal)?;
+        // Una descarga cancelada o cortada deja su parte: se empieza de nuevo.
+        let _ = tokio::fs::remove_file(&temporal).await;
         let mut archivo = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -499,7 +548,7 @@ pub async fn descargar<F: Fn(u64, u64)>(d: Disponible, progreso: F) -> Result<Pr
             .map_err(|_| Error::Disco)?;
         let mut hash = Sha256::new();
         let mut recibidos = 0u64;
-        while let Some(chunk) = respuesta.chunk().await.map_err(|_| Error::Red)? {
+        while let Some(chunk) = respuesta.chunk().await.map_err(|e| registro::red(e))? {
             recibidos += chunk.len() as u64;
             if recibidos > d.bytes || recibidos > MAX_ARCHIVO {
                 return Err(Error::Integridad);
@@ -836,7 +885,10 @@ mod tests {
             notas: vec![Nota {
                 tipo: "mejora".into(),
                 texto: "Consola más rápida.".into(),
+                titulo: None,
             }],
+            importante: None,
+            esquema: 1,
             plataformas: BTreeMap::from([(
                 PLATAFORMA.into(),
                 Artefacto {
@@ -877,6 +929,15 @@ mod tests {
         std::fs::remove_file(&archivo).unwrap();
         std::fs::remove_dir(&carpeta).unwrap();
         std::fs::remove_dir(&raiz).unwrap();
+    }
+
+    #[test]
+    fn canal_beta_no_ofrece_estable_de_la_misma_version() {
+        let (mut release, mut manifest) = datos();
+        manifest.compilacion = 42;
+        release.tag_name = tag(&manifest.version, 42, false);
+        release.assets[0].browser_download_url = release.assets[0].browser_download_url.replace("/v0.2.0/", "/v0.2.0-build.42/");
+        assert!(resolver_compilacion(release, manifest, "0.2.0", 10, false, Canal::Beta).unwrap().is_none());
     }
 
     #[test]
